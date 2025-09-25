@@ -1,0 +1,433 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>푸쉬업 카운터 (전면카메라 / 수동 임계 보정)</title>
+  <style>
+    :root { --fg:#0b1320; --muted:#667085; --accent:#2563eb; --bg:#f8fafc; --card:#ffffff; }
+    html,body{height:100%}
+    body{margin:0;font-family:system-ui,-apple-system,Segoe UI,Roboto,Apple SD Gothic Neo,Pretendard,sans-serif;background:var(--bg);color:var(--fg)}
+    .wrap{max-width:760px;margin:0 auto;padding:20px}
+    .card{background:var(--card);border-radius:16px;box-shadow:0 8px 30px rgba(10,20,40,.08);padding:20px}
+    h1{margin:0 0 8px 0;font-size:1.4rem}
+    p{margin:6px 0;color:var(--muted)}
+    video{width:100%;max-height:44vh;border-radius:12px;background:#000}
+    .row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+    button{appearance:none;border:0;border-radius:12px;padding:12px 16px;font-weight:600;cursor:pointer}
+    .btn{background:var(--accent);color:#fff}
+    .btn:disabled{opacity:.6;cursor:not-allowed}
+    .btn2{background:#e2e8f0;color:#0b1320}
+    .stat{display:flex;flex-direction:column;gap:4px;align-items:flex-start;background:#f1f5f9;border-radius:12px;padding:10px 12px;min-width:130px}
+    .stat b{font-size:1.4rem}
+    .badge{display:inline-block;background:#e2e8f0;border-radius:999px;padding:4px 10px;font-weight:700}
+    .meter{height:10px;background:#e2e8f0;border-radius:999px;overflow:hidden}
+    .meter > div{height:100%;width:0%}
+    .hint{font-size:.9rem;color:var(--muted)}
+    .ok{color:#059669}
+    .warn{color:#b45309}
+    .toast{position:fixed;bottom:16px;left:50%;transform:translateX(-50%);background:#111827;color:#fff;padding:10px 14px;border-radius:10px;opacity:0;transition:opacity .2s}
+    .toast.show{opacity:1}
+    footer{margin-top:12px;font-size:12px;color:#94a3b8}
+    input[type="number"]{padding:10px;border-radius:10px;border:1px solid #cbd5e1;width:90px}
+  </style>
+</head>
+<body>
+  <div class="wrap">
+    <div class="card">
+      <h1>푸쉬업 카운터 (전면카메라 / 수동 임계 보정)</h1>
+      <p>절차: <b>카메라 켜기 → 보정 시작 → 상 상태 확인 → 하 상태 확인 → 시작</b></p>
+      <div class="row">
+        <button id="btnStart" class="btn">확인(카메라 켜기)</button>
+        <button id="btnCalib" class="btn2" disabled>보정 시작</button>
+      </div>
+
+      <!-- Calibration Step: capture UP then DOWN thresholds -->
+      <div id="calibBox" style="display:none">
+        <p id="calibGuide"><b>올라가 있는 상태</b>일 때 ‘상 상태 확인’을 눌러주세요.</p>
+        <div class="row">
+          <button id="btnCapUp" class="btn2">상 상태 확인</button>
+          <button id="btnCapDown" class="btn2" disabled>하 상태 확인</button>
+        </div>
+        <div class="row">
+          <div class="stat"><span>현재 밝기(EMA)</span><b id="lblNow">-</b><div class="meter"><div id="barNow"></div></div></div>
+          <div class="stat"><span>상 임계값</span><b id="lblUp">-</b><span class="hint">±퍼센트 허용 범위 적용</span></div>
+          <div class="stat"><span>하 임계값</span><b id="lblDown">-</b><span class="hint">±퍼센트 허용 범위 적용</span></div>
+        </div>
+        <div class="row">
+          <span class="badge">허용 범위(±%)</span>
+          <button id="tolMinus" class="btn2">-</button>
+          <input id="tolInput" type="number" min="0.2" max="10" step="0.1" value="1">
+          <button id="tolPlus" class="btn2">+</button>
+          <span class="hint">기본 1%. 필요 시 조정</span>
+        </div>
+        <div class="row" id="readyRow" style="display:none">
+          <p class="ok">보정 완료. <b>시작</b>을 누르면 카운트합니다.</p>
+          <button id="btnGo" class="btn">시작</button>
+        </div>
+      </div>
+
+      <!-- Counting UI -->
+      <div id="countBox" style="display:none">
+        <div class="row">
+          <div class="stat"><span>개수</span><b id="lblCount">0</b></div>
+          <div class="stat"><span>예상 단계</span><b id="lblStage">Up→Down→Up</b></div>
+          <div class="stat"><span>현재 상태</span><b id="lblState">-</b></div>
+        </div>
+        <p class="hint">‘상 임계값 근처(±%)’를 Up, ‘하 임계값 근처(±%)’를 Down으로 간주합니다. Up→Down→Up을 1회로 계산합니다.</p>
+        <div class="row">
+          <button id="btnPause" class="btn2">일시정지</button>
+          <button id="btnRecal" class="btn2">재보정</button>
+        </div>
+      </div>
+
+      <video id="video" playsinline autoplay muted></video>
+      <canvas id="canvas" width="160" height="120" hidden></canvas>
+      <footer>프라이버시: 영상은 기기에서만 처리되며 서버로 전송되지 않습니다.</footer>
+    </div>
+  </div>
+  <div id="toast" class="toast"></div>
+
+<script>
+(() => {
+  const video = document.getElementById('video');
+  const canvas = document.getElementById('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+  // Buttons & UI
+  const btnStart = document.getElementById('btnStart');
+  const btnCalib = document.getElementById('btnCalib');
+  const btnCapUp = document.getElementById('btnCapUp');
+  const btnCapDown = document.getElementById('btnCapDown');
+  const btnGo = document.getElementById('btnGo');
+  const btnPause = document.getElementById('btnPause');
+  const btnRecal = document.getElementById('btnRecal');
+  const tolMinus = document.getElementById('tolMinus');
+  const tolPlus = document.getElementById('tolPlus');
+  const tolInput = document.getElementById('tolInput');
+
+  // Boxes
+  const calibBox = document.getElementById('calibBox');
+  const countBox = document.getElementById('countBox');
+  const readyRow = document.getElementById('readyRow');
+  const calibGuide = document.getElementById('calibGuide');
+
+  // Labels
+  const lblNow = document.getElementById('lblNow');
+  const barNow = document.getElementById('barNow');
+  const lblUp = document.getElementById('lblUp');
+  const lblDown = document.getElementById('lblDown');
+  const lblCount = document.getElementById('lblCount');
+  const lblStage = document.getElementById('lblStage');
+  const lblState = document.getElementById('lblState');
+  const toast = document.getElementById('toast');
+
+  // State
+  let stream = null;
+  let raf = null;
+  let wakeLock = null;
+
+  // EMA smoothing for brightness
+  let ema = null;
+  const alpha = 0.12;
+
+  // Thresholds and tolerance
+  let upRef = null;
+  let downRef = null;
+  let tolPct = 1.0; // ±%
+
+  // Counting FSM
+  // stages: 'await_up' -> 'await_down' -> 'await_up' (count++, then continue expecting down...)
+  let stage = 'await_up';
+  let paused = false;
+  let count = 0;
+
+  function showToast(msg) {
+    toast.textContent = msg;
+    toast.classList.add('show');
+    setTimeout(()=> toast.classList.remove('show'), 1200);
+  }
+
+  function avgLuma() {
+    ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+    const { data } = ctx.getImageData(0, 0, canvas.width, canvas.height);
+    let sum = 0;
+    for (let i=0;i<data.length;i+=4){
+      sum += 0.299*data[i] + 0.587*data[i+1] + 0.114*data[i+2];
+    }
+    const y = sum / (canvas.width*canvas.height);
+    ema = (ema==null) ? y : alpha*y + (1-alpha)*ema;
+    return ema;
+  }
+
+  function inRange(y, ref) {
+    if (ref == null) return false;
+    const band = Math.max(0.1, ref * (tolPct/100));
+    return Math.abs(y - ref) <= band;
+  }
+
+  function updateLabels(y) {
+    lblNow.textContent = y.toFixed(1);
+    barNow.style.width = Math.min(100, Math.max(0, (y/255)*100)) + '%';
+    lblUp.textContent = (upRef==null? '-' : upRef.toFixed(1)) + (upRef==null?'':' (±'+tolPct+'%)');
+    lblDown.textContent = (downRef==null? '-' : downRef.toFixed(1)) + (downRef==null?'':' (±'+tolPct+'%)');
+    lblCount.textContent = String(count);
+    lblStage.textContent = (stage==='await_up'?'Up 시작 대기':'Down 대기 → Up 대기');
+  }
+
+  function requestWakeLock() {
+    if ('wakeLock' in navigator && navigator.wakeLock.request) {
+      navigator.wakeLock.request('screen').then(lock => {
+        wakeLock = lock;
+        lock.addEventListener('release', () => { wakeLock = null; });
+      }).catch(()=>{});
+    }
+  }
+
+  async function startCamera() {
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({
+        video: { facingMode: 'user', width: { ideal: 640 }, height: { ideal: 480 } },
+        audio: false
+      });
+      video.srcObject = stream;
+      await video.play();
+      btnCalib.disabled = false;
+      showToast('카메라 시작됨 (전면)');
+      requestWakeLock();
+      if (!raf) raf = requestAnimationFrame(loop);
+    } catch(e) {
+      alert('카메라 권한이 필요합니다. 오류: ' + e.message);
+      console.error(e);
+    }
+  }
+
+  function loop() {
+    const y = avgLuma();
+    updateLabels(y);
+
+    // Live state preview (not affecting counting when paused/uncalibrated)
+    let stateStr = '-';
+    if (upRef!=null && inRange(y, upRef)) stateStr = 'Up 근처';
+    else if (downRef!=null && inRange(y, downRef)) stateStr = 'Down 근처';
+    else stateStr = '중간';
+    lblState.textContent = stateStr;
+
+    if (!paused && countBox.style.display !== 'none' && upRef!=null && downRef!=null) {
+      // FSM based on strict sequence: Up -> Down -> Up
+      if (stage === 'await_up') {
+        if (inRange(y, upRef)) {
+          stage = 'await_down'; // armed
+          showToast('시작 Up 확인');
+        }
+      } else if (stage === 'await_down') {
+        if (inRange(y, downRef)) {
+          stage = 'await_up'; // next we want Up to complete a cycle
+          showToast('Down 확인');
+        }
+      } else {
+        // not used
+      }
+
+      // Count when we just transitioned from await_down -> await_up AND detected Up
+      // Implementation above sets stage to await_up only when Down detected.
+      // So we need to detect Up AFTER that to complete the cycle.
+      if (stage === 'await_up' && inRange(y, upRef)) {
+        // However, to avoid instant double-detection, ensure we previously saw a Down within band recently.
+        // We'll use a simple cooldown approach:
+        if (cycleArmed) {
+          count++;
+          lblCount.textContent = String(count);
+          showToast(count + ' 회');
+          // For next cycle, we remain expecting Down, starting from this Up
+          stage = 'await_down';
+          cycleArmed = false;
+        }
+      }
+    }
+
+    raf = requestAnimationFrame(loop);
+  }
+
+  // Additional cycle arming flag to ensure Up->Down occurred before counting Up
+  let cycleArmed = false;
+  // Hook into stage changes to handle arming logic
+  const stageHandler = new Proxy({ val: 'await_up' }, {
+    set(target, prop, value) { target[prop] = value; return true; }
+  });
+
+  // Replace stage transitions with helper functions to set arming
+  function setStageAwaitDown() {
+    stage = 'await_down';
+    cycleArmed = true; // After we confirmed initial Up, we want Down next; when we later get Down, we arm for final Up
+  }
+  function setStageAwaitUpAndArm() {
+    stage = 'await_up';
+    cycleArmed = true; // We have confirmed Down; next Up completes a cycle
+  }
+
+  // Rewire loop stage transitions using helpers
+  // We'll override the earlier transitions with event-based handlers in a cleaner way:
+  // We'll use observers for Up/Down detection edges within tolerance with simple debouncing
+  let wasUp = false, wasDown = false;
+  function edgeDetector(y) {
+    const isUp = inRange(y, upRef);
+    const isDown = inRange(y, downRef);
+
+    // Debounce: trigger on rising edge into band
+    if (stage === 'await_up') {
+      if (isUp && !wasUp) {
+        if (cycleArmed) {
+          // completing cycle
+          count++;
+          showToast(count + ' 회');
+          lblCount.textContent = String(count);
+          stage = 'await_down'; // next cycle
+          cycleArmed = false;
+        } else {
+          // initial Up at the very beginning
+          stage = 'await_down';
+          cycleArmed = true; // now we expect Down, and after that we'll expect Up to complete
+          showToast('시작 Up 확인');
+        }
+      }
+    } else if (stage === 'await_down') {
+      if (isDown && !wasDown) {
+        // Down reached; now await Up to complete a cycle
+        stage = 'await_up';
+        cycleArmed = true;
+        showToast('Down 확인');
+      }
+    }
+
+    wasUp = isUp;
+    wasDown = isDown;
+  }
+
+  // We'll integrate edgeDetector into loop without duplicating counting logic
+  const _origLoop = loop;
+  function loop() {
+    const y = avgLuma();
+    updateLabels(y);
+
+    // Live state preview
+    let stateStr = '-';
+    if (upRef!=null && inRange(y, upRef)) stateStr = 'Up 근처';
+    else if (downRef!=null && inRange(y, downRef)) stateStr = 'Down 근처';
+    else stateStr = '중간';
+    lblState.textContent = stateStr;
+
+    if (!paused && countBox.style.display !== 'none' && upRef!=null && downRef!=null) {
+      edgeDetector(y);
+    }
+
+    raf = requestAnimationFrame(loop);
+  }
+
+  // UI Handlers
+  btnStart.addEventListener('click', async () => {
+    await startCamera();
+    btnStart.disabled = true;
+    btnCalib.disabled = false;
+  });
+
+  btnCalib.addEventListener('click', () => {
+    if (!stream) return;
+    calibBox.style.display = 'block';
+    countBox.style.display = 'none';
+    readyRow.style.display = 'none';
+    btnCapUp.disabled = false;
+    btnCapDown.disabled = true;
+    upRef = null; downRef = null;
+    ema = null;
+    showToast('보정 시작');
+    calibGuide.innerHTML = "<b>올라가 있는 상태</b>일 때 ‘상 상태 확인’을 눌러주세요.";
+  });
+
+  btnCapUp.addEventListener('click', () => {
+    // Capture current EMA as Up reference
+    if (ema == null) return showToast('영상 준비 중...');
+    upRef = ema;
+    btnCapUp.disabled = true;
+    btnCapDown.disabled = false;
+    calibGuide.innerHTML = "<b>내려가 있는 상태</b>일 때 ‘하 상태 확인’을 눌러주세요.";
+    showToast('상 임계값 설정: ' + upRef.toFixed(1));
+  });
+
+  btnCapDown.addEventListener('click', () => {
+    if (ema == null) return showToast('영상 준비 중...');
+    downRef = ema;
+    btnCapDown.disabled = true;
+    readyRow.style.display = 'flex';
+    calibGuide.innerHTML = "상/하 임계 설정 완료. 필요 시 허용범위를 조정하세요.";
+    showToast('하 임계값 설정: ' + downRef.toFixed(1));
+  });
+
+  btnGo.addEventListener('click', () => {
+    if (upRef==null || downRef==null) return;
+    count = 0; lblCount.textContent = '0';
+    stage = 'await_up'; cycleArmed = false;
+    wasUp = false; wasDown = false;
+    paused = false;
+    countBox.style.display = 'block';
+    showToast('시작');
+  });
+
+  btnPause.addEventListener('click', () => {
+    paused = !paused;
+    btnPause.textContent = paused ? '계속' : '일시정지';
+    showToast(paused ? '일시정지' : '계속');
+  });
+
+  btnRecal.addEventListener('click', () => {
+    countBox.style.display = 'none';
+    calibBox.style.display = 'block';
+    readyRow.style.display = 'none';
+    btnCapUp.disabled = false;
+    btnCapDown.disabled = true;
+    upRef = null; downRef = null; ema = null;
+    stage = 'await_up'; cycleArmed = false; wasUp=false; wasDown=false;
+    showToast('재보정');
+    calibGuide.innerHTML = "<b>올라가 있는 상태</b>일 때 ‘상 상태 확인’을 눌러주세요.";
+  });
+
+  tolMinus.addEventListener('click', () => {
+    let v = parseFloat(tolInput.value||'1');
+    v = Math.max(0.2, (v-0.1));
+    tolInput.value = v.toFixed(1);
+    tolPct = v;
+    showToast('허용 범위: ±' + v + '%');
+  });
+  tolPlus.addEventListener('click', () => {
+    let v = parseFloat(tolInput.value||'1');
+    v = Math.min(10, (v+0.1));
+    tolInput.value = v.toFixed(1);
+    tolPct = v;
+    showToast('허용 범위: ±' + v + '%');
+  });
+  tolInput.addEventListener('change', () => {
+    let v = parseFloat(tolInput.value||'1');
+    if (isNaN(v)) v = 1;
+    v = Math.min(10, Math.max(0.2, v));
+    tolInput.value = v.toFixed(1);
+    tolPct = v;
+    showToast('허용 범위: ±' + v + '%');
+  });
+
+  // Page lifecycle
+  document.addEventListener('visibilitychange', () => {
+    if (document.hidden) {
+      if (raf) cancelAnimationFrame(raf), raf = null;
+      if (wakeLock) wakeLock.release().catch(()=>{});
+    } else {
+      if (!raf) raf = requestAnimationFrame(loop);
+      requestWakeLock();
+    }
+  });
+  window.addEventListener('beforeunload', () => {
+    if (stream) stream.getTracks().forEach(t => t.stop());
+  });
+})();
+</script>
+</body>
+</html>
